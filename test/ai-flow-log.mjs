@@ -180,3 +180,174 @@ test('animated SVGs do not delay AI and a changed destination rejects the old la
     assert.equal(await page.locator('#widget').getAttribute('aria-label'), '현재 주소의 기능');
   } finally { await browser.close(); }
 });
+
+test('continuous carousel changes leave stable AI results usable and reject replaced banner images', async () => {
+  const bundle = await build({ entryPoints: ['src/content.js'], bundle: true, format: 'iife', write: false });
+  const browser = await chromium.launch(process.env.CHROME
+    ? { executablePath: process.env.CHROME } : { channel: 'chromium' });
+  try {
+    const page = await browser.newPage();
+    await page.route('https://example.com/carousel', (route) => route.fulfill({
+      contentType: 'text/html', body: '<!doctype html><main><div id="slides"></div><section id="controls"></section></main>',
+    }));
+    await page.route('https://example.com/visual.png?*', (route) => route.fulfill({
+      contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=', 'base64'),
+    }));
+    await page.addInitScript(() => {
+      window.requests = [];
+      window.saves = [];
+      window.chrome = { runtime: { id: 'test-extension', async sendMessage(message) {
+        if (message.type === 'focusbridge:previous:lookup') {
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          return { ok: true, records: [] };
+        }
+        if (message.type === 'focusbridge:ai:infer') return new Promise((resolve) => requests.push({
+          message,
+          reply(labels) {
+            resolve({ status: 'ok', results: message.items.map(({ payload }) => ({
+              requestId: payload.requestId, label: labels[payload.attributes.id],
+            })) });
+          },
+        }));
+        if (message.type === 'focusbridge:ai:save') return new Promise((resolve) => saves.push(() =>
+          resolve({ status: 'ok', results: message.ids.map((requestId) => ({ requestId, status: 'saved' })) })));
+        return { images: [] };
+      } } };
+    });
+    await page.goto('https://example.com/carousel');
+    await page.addScriptTag({ content: bundle.outputFiles[0].text });
+    await page.waitForFunction(() => window.__focusBridge?.report.length === 0);
+    await page.evaluate(() => {
+      document.querySelector('#controls').innerHTML = '<a id="widget" href="/widget"><svg aria-hidden="true" width="20" height="20"><path d="M 0 0 H 12 V 12 Z"/></svg></a>';
+      const carousel = document.querySelector('#slides');
+      carousel.innerHTML = '<canvas></canvas><a id="feature" href="/article"><img src="/visual.png?edition=one" alt="" width="140" height="35"></a>';
+      window.step = 0;
+      window.oldLabelApplied = false;
+      setInterval(() => { carousel.dataset.slide = ++step; }, 30);
+      const banner = document.querySelector('#feature');
+      new MutationObserver((records) => {
+        oldLabelApplied ||= banner.getAttribute('aria-label') === '이전 배너 카드'
+          || records.some(({ oldValue }) => oldValue === '이전 배너 카드');
+      }).observe(banner, { attributeFilter: ['aria-label'], attributeOldValue: true });
+    });
+    await page.waitForFunction(() => requests.length === 1, null, { timeout: 8000 });
+    const first = await page.evaluate(() => requests[0].message.items.map(({ payload, fingerprint }) => ({ id: payload.attributes.id, fingerprint: Boolean(fingerprint) })));
+    assert.deepEqual(first, [{ id: 'feature', fingerprint: false }, { id: 'widget', fingerprint: true }]);
+    await page.evaluate(() => {
+      document.querySelector('#feature img').src = '/visual.png?edition=two';
+      requests[0].reply({ feature: '이전 배너 카드', widget: '사용 도구 열기' });
+    });
+    await page.waitForFunction(() => document.querySelector('#widget').getAttribute('aria-label') === '사용 도구 열기');
+    assert.equal(await page.evaluate(() => oldLabelApplied), false);
+    await page.waitForFunction(() => requests.length === 2);
+    assert.deepEqual(await page.evaluate(() => requests[1].message.items.map(({ payload }) => payload.attributes.id)), ['feature']);
+    await page.evaluate(() => {
+      window.stepBeforeReply = step;
+      requests[1].reply({ feature: '현재 배너 카드' });
+    });
+    await page.waitForFunction(() => step > stepBeforeReply
+      && document.querySelector('#feature').getAttribute('aria-label') === '현재 배너 카드');
+    assert.equal(await page.evaluate(() => oldLabelApplied), false);
+    assert.equal(await page.evaluate(() => saves.length), 1);
+    await page.evaluate(() => saves[0]());
+  } finally { await browser.close(); }
+});
+
+test('carousel banners get a fallback, throttle automatic requests and prioritize user navigation', async () => {
+  const bundle = await build({ entryPoints: ['src/content.js'], bundle: true, format: 'iife', write: false });
+  const browser = await chromium.launch(process.env.CHROME
+    ? { executablePath: process.env.CHROME } : { channel: 'chromium' });
+  try {
+    const page = await browser.newPage();
+    const ids = ['sale', 'books', 'travel', 'food'];
+    await page.route('https://example.com/slides', (route) => route.fulfill({
+      contentType: 'text/html; charset=utf-8', body: `<!doctype html><main><style>
+        .hero { width: 300px; height: 120px; overflow: hidden; position: relative; }
+        .swiper-slide { position: absolute; left: 100%; }
+        .swiper-slide-active { left: 0; }
+        .swiper-slide a { display: block; width: 0; height: 0; }
+        [data-carousel-next] { position: absolute; bottom: 0; }
+        </style><section><a id="widget" href="/widget"><svg aria-hidden="true" width="20" height="20">
+        <rect width="20" height="20"/></svg></a></section><div class="hero"><div class="swiper-wrapper">
+        ${ids.map((id, index) => `<div class="swiper-slide${index === 0 ? ' swiper-slide-active' : ''}">
+          <a id="${id}" href="/offers/${id}"><img src="/slide.png?offer=${id}" width="300" height="80" alt=""></a></div>`).join('')}
+        </div><button data-carousel-next>다음</button></div></main>`,
+    }));
+    await page.route('https://example.com/slide.png?*', (route) => route.fulfill({
+      contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=', 'base64'),
+    }));
+    await page.addInitScript(() => {
+      window.now = Date.now();
+      Date.now = () => now;
+      window.requests = [];
+      window.chrome = { runtime: { id: 'test-extension', async sendMessage(message) {
+        if (message.type === 'focusbridge:previous:lookup') return { ok: true, records: [] };
+        if (message.type === 'focusbridge:ai:infer') return new Promise((resolve) => requests.push({
+          ids: message.items.map(({ payload }) => payload.attributes.id),
+          reply() {
+            resolve({ status: 'ok', results: message.items.map(({ payload }) => ({
+              requestId: payload.requestId, label: `${payload.attributes.id} 안내`,
+            })) });
+          },
+        }));
+        if (message.type === 'focusbridge:ai:save') return { results: [] };
+        return { images: [] };
+      } } };
+    });
+    await page.goto('https://example.com/slides');
+    await page.evaluate(() => {
+      window.showSlide = (id) => {
+        document.querySelector('.swiper-slide-active').classList.remove('swiper-slide-active');
+        document.getElementById(id).parentElement.classList.add('swiper-slide-active');
+      };
+      document.querySelector('[data-carousel-next]').addEventListener('click', () => showSlide('food'));
+    });
+    await page.addScriptTag({ content: bundle.outputFiles[0].text });
+    const requestIds = () => page.evaluate(() => requests.map((request) => request.ids));
+    const activate = (id) => page.evaluate((id) => showSlide(id), id);
+    const waitForDeferred = (id) => page.waitForFunction((id) => __focusBridge?.report.some((row) =>
+      row.context.id === id && row.aiStatus === 'carousel-deferred'), id);
+    const reply = (index) => page.evaluate((index) => requests[index].reply(), index);
+
+    await page.waitForFunction(() => requests.length === 1);
+    assert.deepEqual(await requestIds(), [['widget', 'sale']]);
+    assert.equal(await page.locator('#sale').getAttribute('aria-label'), '배너 이미지 1');
+    await reply(0);
+    await page.waitForFunction(() => document.querySelector('#sale').getAttribute('aria-label') === 'sale 안내');
+
+    await activate('books');
+    await waitForDeferred('books');
+    await activate('travel');
+    await waitForDeferred('travel');
+    assert.equal(await page.locator('#travel').getAttribute('aria-label'), '배너 이미지 3');
+    assert.deepEqual(await requestIds(), [['widget', 'sale']]);
+
+    await page.evaluate(() => {
+      now += 15001;
+      document.querySelector('.hero').dataset.refresh = '1';
+    });
+    await page.waitForFunction(() => requests.length === 2);
+    assert.deepEqual((await requestIds())[1], ['travel']);
+    await reply(1);
+    await page.waitForFunction(() => document.querySelector('#travel').getAttribute('aria-label') === 'travel 안내');
+
+    await page.getByRole('button', { name: '다음' }).click();
+    await page.waitForFunction(() => requests.length === 3);
+    assert.deepEqual((await requestIds())[2], ['food']);
+    await reply(2);
+    await page.waitForFunction(() => document.querySelector('#food').getAttribute('aria-label') === 'food 안내');
+
+    await activate('books');
+    await waitForDeferred('books');
+    await page.locator('#books').focus();
+    await page.waitForFunction(() => requests.length === 4);
+    assert.deepEqual((await requestIds())[3], ['books']);
+    await reply(3);
+    await page.waitForFunction(() => document.querySelector('#books').getAttribute('aria-label') === 'books 안내');
+
+    await activate('sale');
+    await page.waitForFunction(() => __focusBridge?.report.some((row) => row.context.id === 'sale'
+      && row.aiReused === true && row.labelApplied));
+    assert.equal((await requestIds()).length, 4);
+  } finally { await browser.close(); }
+});

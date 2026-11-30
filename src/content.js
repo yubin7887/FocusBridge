@@ -1,5 +1,6 @@
 // 수집 → 탐지 → 이전 방문 매칭 → 사전 매칭.
 import { resolveAiResults } from './ai-flow.js';
+import { carouselBanner, createCarouselAi } from './carousel-ai.js';
 import { collectRoots, collectTargets } from './collector.js';
 import { findIcon } from './ai-payload.js';
 import { detectMissingNames } from './detector.js';
@@ -62,12 +63,18 @@ function cssPath(el) {
 const lookupPrevious = createPreviousLookup();
 const labels = createLabelController();
 const logReport = createReportLogger();
+const carouselAi = createCarouselAi(scheduleScan);
 let generation = 0;
 let timer = null;
+let scanDeadline = null;
+const SCAN_DEBOUNCE_MS = 500;
+const MAX_SCAN_WAIT_MS = 1500;
 const animationTimers = new Map();
 let animationScanDue = false;
 let processingScan = null;
+let publishedScan = null;
 let observedUrl = location.href;
+let navigationVersion = 0;
 let aiRetryTimer = null;
 let aiRetried = false;
 function scheduleAiRetry(retryAt, pageUrl) {
@@ -80,21 +87,33 @@ function scheduleAiRetry(retryAt, pageUrl) {
   }, Math.max(0, retryAt - Date.now()));
 }
 
+function detect(root) {
+  const targets = collectTargets(root);
+  return { targets, missing: detectMissingNames(targets) };
+}
+
 export async function scan(root = document) {
   clearTimeout(timer);
   timer = null;
+  scanDeadline = null;
   clearAnimationScan();
-  const scanId = ++generation;
-  processingScan = scanId;
+  const startedScan = ++generation;
+  processingScan = startedScan;
   window.__focusBridge = null;
   const pageUrl = location.href;
+  const pageVersion = navigationVersion;
+  const isSamePage = () => pageVersion === navigationVersion && location.href === pageUrl;
   observeRoots();
   if (pageUrl !== observedUrl) labels.restoreAll();
   const t0 = performance.now();
-  // Read native names synchronously, then keep the current labels during the lookup.
-  const { targets, missing, report } = labels.withOriginalLabels(() => {
-    const targets = collectTargets(root);
-    const missing = detectMissingNames(targets);
+  const initial = labels.withOriginalLabels(() => detect(root));
+  labels.keepOnly(initial.missing.map(({ element }) => element));
+  const canLookupPrevious = initial.missing.length > 0 && window === window.top;
+  const previous = canLookupPrevious ? await lookupPrevious(pageUrl) : { status: 'skipped', records: [] };
+  if (processingScan !== startedScan || !isSamePage()) return null;
+  const { targets, missing, report, fingerprints } = labels.withOriginalLabels(() => {
+    // The lookup is page-wide, so match against the current DOM after it returns.
+    const { targets, missing } = canLookupPrevious ? detect(root) : initial;
     const report = missing.map((m) => ({
       status: m.status,
       role: m.role,
@@ -104,34 +123,24 @@ export async function scan(root = document) {
       selector: cssPath(m.element),
       context: extractContext(m.element),
     }));
-    return { targets, missing, report };
+    const fingerprints = canLookupPrevious ? missing.map(({ element }) => createFingerprint(element)) : [];
+    return { targets, missing, report, fingerprints };
   });
-  labels.keepOnly(missing.map(({ element }) => element));
-  const canLookupPrevious = missing.length > 0 && window === window.top;
-  const previous = canLookupPrevious
-    ? await lookupPrevious(pageUrl) : { status: 'skipped', records: [] };
-  // 이전 검사나 다른 URL의 응답은 게시하지 않는다.
-  if (scanId !== generation || location.href !== pageUrl) return null;
-  // observer가 감지하지 못하는 checked 등의 프로퍼티 변경도 다시 확인한다.
-  const fingerprints = canLookupPrevious
-    ? labels.withOriginalLabels(() => {
-      const currentMissing = detectMissingNames(collectTargets(root));
-      if (currentMissing.length !== missing.length || currentMissing.some((m, i) =>
-        m.element !== missing[i].element || m.status !== missing[i].status || m.name !== missing[i].name
-        || m.role !== missing[i].role || (m.reason ?? null) !== report[i].reason
-        || (m.hiddenText ?? null) !== report[i].hiddenText
-        || JSON.stringify(report[i].context) !== JSON.stringify(extractContext(m.element)))) return null;
-      // The lookup returns all records for this page. Match the exact current DOM once.
-      return currentMissing.map(({ element }) => createFingerprint(element));
-    }) : [];
-  if (!fingerprints) { scheduleScan(); return null; }
+  const scanId = generation;
   const common = pageCommon(report); // 전체 report 기준을 유지한다.
+  const carouselBanners = new Map();
   for (let i = 0; i < report.length; i++) {
-    const { x, y, width, height } = missing[i].element.getBoundingClientRect();
+    const { element } = missing[i];
+    const { x, y, width, height } = element.getBoundingClientRect();
     report[i].context.rect = { x: Math.round(x), y: Math.round(y), w: Math.round(width), h: Math.round(height) };
     report[i].match = matchPrevious(fingerprints[i], previous.records)
       || matchItem(report[i], pageUrl, common);
+    const banner = carouselBanner(element, report[i]);
+    if (!banner) continue;
+    carouselBanners.set(element, banner);
+    if (report[i].match.decision === 'ai') report[i].match.pattern = 'BANNER';
   }
+  carouselAi.choose([...carouselBanners.values()]);
   numberLabels(report); // 광고 1, 광고 2… / 슬라이드 점 번호
   // 대신 쓸 이름(fallback, 사전 0.10.0)이 있는 항목도 붙은 이름을 유지한다
   labels.keepOnly(missing.filter((_, index) => report[index].match.decision === 'confirm' || report[index].match.fallback)
@@ -143,14 +152,22 @@ export async function scan(root = document) {
   showOverlay(missing);
   const result = { targets, missing, report, pageUrl, scanId, previousStatus: previous.status,
     withOriginalLabels: labels.withOriginalLabels };
+  publishedScan = scanId;
   window.__focusBridge = result;
-  const isCurrent = () => scanId === generation && location.href === pageUrl;
-  void resolveAiResults(result, fingerprints, isCurrent)
-    .then((retryAt) => { if (isCurrent()) scheduleAiRetry(retryAt, pageUrl); })
+  // A scheduled rescan cannot replace an AI result until its own DOM snapshot is ready.
+  const canProcessAi = () => publishedScan === scanId && isSamePage();
+  void resolveAiResults(result, fingerprints, {
+    isCurrent: canProcessAi,
+    snapshotIsCurrent: () => scanId === generation,
+    applyMatches: labels.applyMatches,
+    carouselAi,
+    carouselBanners,
+  })
+    .then((retryAt) => { if (canProcessAi()) scheduleAiRetry(retryAt, pageUrl); })
     .catch(() => { result.aiStatus = 'unavailable'; })
     .finally(() => {
-      if (isCurrent()) logReport(result, fingerprints, elapsed, frame);
-      if (processingScan !== scanId) return;
+      if (window.__focusBridge === result && canProcessAi()) logReport(result, fingerprints, elapsed, frame);
+      if (processingScan !== startedScan) return;
       processingScan = null;
       runAnimationScan();
     });
@@ -202,11 +219,13 @@ function scheduleAnimationScan(svg) {
   }, 500));
 }
 function scheduleScan() {
-  generation++; // 디바운스가 끝나기 전에 기존 응답부터 무효화한다.
+  generation++;
   window.__focusBridge = null;
   clearAnimationScan();
+  const now = performance.now();
+  scanDeadline ??= now + MAX_SCAN_WAIT_MS;
   clearTimeout(timer);
-  timer = setTimeout(runScan, 500);
+  timer = setTimeout(runScan, Math.min(SCAN_DEBOUNCE_MS, Math.max(0, scanDeadline - now)));
 }
 function runScan() {
   window.__focusBridgeReady = scan();
@@ -214,7 +233,9 @@ function runScan() {
 function checkNavigation() {
   if (location.href !== observedUrl) {
     observedUrl = location.href;
+    navigationVersion++;
     labels.restoreAll();
+    carouselAi.reset();
     clearTimeout(aiRetryTimer);
     aiRetryTimer = null;
     aiRetried = false;
@@ -222,10 +243,6 @@ function checkNavigation() {
   }
 }
 function start() {
-  window.addEventListener('focusbridge:ai-labels-ready', () => {
-    const result = window.__focusBridge;
-    if (result?.scanId === generation && result.pageUrl === location.href) labels.applyMatches(result.missing, result.report);
-  });
   runScan();
   window.addEventListener('popstate', checkNavigation);
   window.addEventListener('hashchange', checkNavigation);
@@ -235,6 +252,10 @@ function start() {
     if (observeRoots()) scheduleScan();
   }, 500);
   document.addEventListener('change', scheduleScan, true);
+  for (const type of ['focusin', 'click', 'keydown']) document.addEventListener(type, carouselAi.interaction, true);
+  document.addEventListener('scrollend', carouselAi.viewportChanged, true);
+  document.addEventListener('visibilitychange', carouselAi.viewportChanged);
+  window.addEventListener('resize', carouselAi.viewportChanged);
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
 else start();

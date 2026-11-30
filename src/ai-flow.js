@@ -53,10 +53,31 @@ function requestSignature(element, pageKey, evidence, fingerprint) {
     state: [element.disabled, element.checked, element.selected, element.open],
     fingerprint: independentAction ? withoutSvgFrames(canonical) : canonical,
     icons: independentAction ? null : animatedSvgs(element).map((svg) => svg.outerHTML),
+    // The provider sees only a shortened path. Reused banners can change just the query.
+    images: [...element.querySelectorAll('img, picture > source')].map((image) =>
+      ['src', 'srcset', 'sizes', 'media'].map((attribute) => image.getAttribute(attribute))),
   });
 }
 
-export async function resolveAiResults(result, fingerprints, isCurrent, runtime = globalThis.chrome?.runtime) {
+function matchingTargets(work, pageKey, readOriginal) {
+  if (!work.length) return [];
+  const currentTargets = new Set(collectTargets(document));
+  return readOriginal(() => work.flatMap((item) => {
+    const { element, entry, request } = item;
+    if (!currentTargets.has(element)) return [];
+    const now = checkName(element);
+    if (now.status !== entry.status || now.name !== entry.currentName || now.role !== entry.role
+      || (now.reason ?? null) !== (entry.reason ?? null) || (now.hiddenText ?? null) !== (entry.hiddenText ?? null)) return [];
+    const current = request.fingerprint || request.linkKey ? createFingerprint(element) : null;
+    const evidence = buildAiEvidence(element, entry);
+    if (request.linkKey && duplicateLinkKey(element, current, evidence) !== request.linkKey) return [];
+    if (requestSignature(element, pageKey, evidence, current) !== request.signature) return [];
+    return [{ ...item, exactMatch: exactFingerprintMatch(request.fingerprint, current) }];
+  }));
+}
+
+export async function resolveAiResults(result, fingerprints, { isCurrent, snapshotIsCurrent, applyMatches, carouselAi, carouselBanners },
+  runtime = globalThis.chrome?.runtime) {
   const pageKey = createPageKey(result.pageUrl);
   if (duplicateLinksPage !== result.pageUrl) {
     duplicateLinks.clear();
@@ -69,7 +90,9 @@ export async function resolveAiResults(result, fingerprints, isCurrent, runtime 
   const readOriginal = (fn) => result.withOriginalLabels ? result.withOriginalLabels(fn) : fn();
   const work = readOriginal(() => result.report.flatMap((entry, index) => {
     if (entry.match.decision !== 'ai') return [];
-    const element = result.missing[index].element;
+    const target = result.missing[index];
+    const { element } = target;
+    const banner = carouselBanners.get(element);
     const evidence = buildAiEvidence(element, entry);
     const fingerprint = fingerprints[index]?.eligible ? fingerprints[index] : null;
     const signature = requestSignature(element, pageKey, evidence, fingerprint);
@@ -77,12 +100,27 @@ export async function resolveAiResults(result, fingerprints, isCurrent, runtime 
     const existing = linkKey ? duplicateLinks.get(linkKey) : memo.get(element);
     const shared = pendingLinks.get(linkKey);
     const cached = existing?.signature === signature && existing.expires > Date.now() ? existing : null;
+    if (!shared && !cached && !carouselAi.allows(banner)) {
+      entry.aiStatus = 'carousel-deferred';
+      return [];
+    }
     const request = shared ?? cached ?? { signature, payload: { requestId: newRequestId(), ...evidence }, fingerprint, linkKey };
     if (linkKey) pendingLinks.set(linkKey, request);
     request.isCurrent = isCurrent;
-    if (!shared) request.imageElement = element;
-    return [{ element, entry, request, reused: Boolean(shared || cached) }];
+    request.snapshotIsCurrent = snapshotIsCurrent;
+    if (!shared || (banner && carouselAi.allows(banner))) request.target = { element, entry, banner };
+    return [{ element, target, entry, request, reused: Boolean(shared || cached), priority: banner && carouselAi.priority(banner) }];
   }));
+  work.sort((a, b) => Number(Boolean(b.priority)) - Number(Boolean(a.priority)));
+
+  function activeTargets(items) {
+    const active = items.filter(({ request }) => request.isCurrent())
+      .map(({ request }) => ({ ...request.target, request }));
+    const recheck = active.filter(({ request }) => !request.snapshotIsCurrent());
+    if (!recheck.length) return active;
+    const valid = new Set(matchingTargets(recheck, pageKey, readOriginal).map(({ request }) => request));
+    return active.filter(({ request }) => request.snapshotIsCurrent() || valid.has(request));
+  }
 
   for (let offset = 0; offset < work.length; offset += AI_BATCH_SIZE) {
     if (!isCurrent()) return;
@@ -91,10 +129,9 @@ export async function resolveAiResults(result, fingerprints, isCurrent, runtime 
     if (fresh.length) {
       const send = network.then(async () => {
         // A newer scan can take ownership of a pending request during image preparation.
-        const active = fresh.filter(({ request }) => request.isCurrent())
-          .map(({ request }) => ({ request, element: request.imageElement }));
+        const active = activeTargets(fresh).filter(({ banner }) => carouselAi.allows(banner));
         if (!active.length) return { status: 'stale' };
-        const sameImageTarget = ({ request, element }) => request.isCurrent() && request.imageElement === element;
+        const sameImageTarget = ({ request, element }) => request.isCurrent() && request.target.element === element;
         const captured = await collectAiIcons(active, async (viewport, rects) => {
           if (!active.every(sameImageTarget)) return { images: [], status: 'scan-changed' };
           return runtime.sendMessage({ type: CAPTURE_ICONS, pageKey, viewport, rects });
@@ -103,7 +140,8 @@ export async function resolveAiResults(result, fingerprints, isCurrent, runtime 
           const items = sources.filter(({ requestId }) => currentIds.has(requestId));
           return items.length ? runtime.sendMessage({ type: LOAD_IMAGES, pageKey, items }) : { images: [] };
         }).catch(() => null);
-        const current = active.filter(({ request }) => request.isCurrent());
+        const verified = new Set(activeTargets(active).filter(({ banner }) => carouselAi.allows(banner)).map(({ request }) => request));
+        const current = active.filter(({ request }) => verified.has(request));
         if (!current.length) return { status: 'stale' };
         try {
           const items = current.map((item) => {
@@ -114,6 +152,7 @@ export async function resolveAiResults(result, fingerprints, isCurrent, runtime 
           });
           const imageStatus = items.every(({ image }) => image) ? 'attached'
             : captured?.status === 'captured' ? 'geometry-changed' : captured?.status || 'scan-changed';
+          for (const { request } of current) carouselAi.sent(request.target.banner);
           return await runtime.sendMessage({ type: INFER_NAMES, pageKey, items, imageStatus });
         } catch { return { status: 'unavailable' }; }
       });
@@ -144,8 +183,8 @@ export async function resolveAiResults(result, fingerprints, isCurrent, runtime 
       }
       return;
     }
-    const failure = replies.find(({ status }) => status !== 'ok');
-    result.aiStatus = failure?.status ?? 'ok';
+    const failure = replies.find(({ status }) => status !== 'ok' && status !== 'stale');
+    result.aiStatus = failure?.status ?? (replies.every(({ status }) => status === 'stale') ? 'stale' : 'ok');
     const ready = batch.flatMap((item, i) => {
       const { entry } = item;
       const { status, label, model, httpStatus, requestCount } = replies[i];
@@ -157,33 +196,18 @@ export async function resolveAiResults(result, fingerprints, isCurrent, runtime 
       entry.aiImageSource = item.request.imageSource ?? 'none';
       return status === 'ok' && label ? [{ ...item, label }] : [];
     });
-    let changed = false;
     const exactMatches = new Set();
-    if (ready.length) {
-      const currentTargets = new Set(collectTargets(document));
-      readOriginal(() => {
-        for (const { element, entry, request, label } of ready) {
-          if (!currentTargets.has(element)) continue;
-          const now = checkName(element);
-          if (now.status !== entry.status || now.name !== entry.currentName || now.role !== entry.role
-            || (now.reason ?? null) !== (entry.reason ?? null) || (now.hiddenText ?? null) !== (entry.hiddenText ?? null)) continue;
-          const current = request.fingerprint || request.linkKey ? createFingerprint(element) : null;
-          const evidence = buildAiEvidence(element, entry);
-          if (request.linkKey && duplicateLinkKey(element, current, evidence) !== request.linkKey) continue;
-          const signature = requestSignature(element, pageKey, evidence, current);
-          if (signature !== request.signature) continue;
-          if (exactFingerprintMatch(request.fingerprint, current)) exactMatches.add(element);
-          // 대신 쓸 이름(fallback)은 남겨 둔다: AI 이름을 쓸 수 없으면 apply-labels.js가 그것을 유지한다
-          entry.match = { decision: 'confirm', pattern: 'AI', label, score: 0, candidates: [], source: 'ai',
-            ...(entry.match.fallback ? { fallback: entry.match.fallback } : {}) };
-          entry.aiStatus = 'label-ready';
-          changed = true;
-        }
-      });
+    const matching = matchingTargets(ready, pageKey, readOriginal);
+    for (const { element, entry, label, exactMatch } of matching) {
+      if (exactMatch) exactMatches.add(element);
+      // Keep a banner's fallback until a usable AI name can replace it.
+      entry.match = { decision: 'confirm', pattern: 'AI', label, score: 0, candidates: [], source: 'ai',
+        ...(entry.match.fallback ? { fallback: entry.match.fallback } : {}) };
+      entry.aiStatus = 'label-ready';
     }
-    if (changed) window.dispatchEvent(new Event('focusbridge:ai-labels-ready'));
+    if (matching.length) applyMatches(matching.map(({ target }) => target), matching.map(({ entry }) => entry));
 
-    const ids = new Set();
+    const unsaved = new Map();
     for (const { element, entry, request } of batch) {
       if (entry.aiStatus !== 'label-ready') continue;
       if (entry.labelApplied !== true || !element.isConnected || element.getAttribute('aria-label') !== entry.match.label) {
@@ -193,24 +217,26 @@ export async function resolveAiResults(result, fingerprints, isCurrent, runtime 
       }
       entry.aiStorage = !request.fingerprint ? 'ineligible' : request.saved ? 'already-saved'
         : exactMatches.has(element) ? 'pending' : 'fingerprint-changed';
-      if (entry.aiStorage === 'pending') ids.add(request.payload.requestId);
+      if (entry.aiStorage === 'pending' && !request.saving) unsaved.set(request.payload.requestId, request);
     }
-    if (ids.size && isCurrent()) {
-      try {
-        const saved = await runtime.sendMessage({ type: SAVE_NAMES, pageKey, ids: [...ids] });
-        for (const { entry, request } of batch) {
-          if (entry.aiStorage !== 'pending') continue;
-          const outcome = saved?.results?.find((row) => row.requestId === request.payload.requestId);
-          entry.aiStorage = outcome?.status || 'storage-error';
+    if (unsaved.size && isCurrent()) {
+      const saved = Promise.resolve().then(() => runtime.sendMessage({ type: SAVE_NAMES, pageKey, ids: [...unsaved.keys()] }))
+        .catch(() => null);
+      // The next scan can apply the same response before this save finishes.
+      for (const [requestId, request] of unsaved) {
+        request.saving = saved.then((reply) => {
+          const outcome = reply?.results?.find((row) => row.requestId === requestId);
           if (outcome && outcome.status !== 'storage-error') request.saved = true;
           // A worker restart or expiry can discard an unused save ticket.
-          if (!outcome && saved?.status === 'ok') request.expires = 0;
-        }
-      } catch {
-        for (const { entry } of batch) {
-          if (entry.aiStorage === 'pending') entry.aiStorage = 'storage-error';
-        }
+          if (!outcome && reply?.status === 'ok') request.expires = 0;
+          return outcome?.status || 'storage-error';
+        }).finally(() => { request.saving = null; });
       }
+    }
+    if (batch.some(({ entry }) => entry.aiStorage === 'pending')) {
+      await Promise.all(batch.filter(({ entry }) => entry.aiStorage === 'pending').map(async ({ entry, request }) => {
+        entry.aiStorage = await request.saving || 'storage-error';
+      }));
     }
     // A reused response may never have been logged if its original scan became stale.
     const firstResults = [];
