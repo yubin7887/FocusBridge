@@ -19,6 +19,11 @@ export function isUnhelpfulGeneratedName(name) {
     || /\.(png|jpe?g|gif|svg|webp|ico)$/i.test(name) || /^https?:\/\//i.test(name);
 }
 
+// 요소 안쪽의 다른 버튼·링크 글자는 그 요소 자신의 이름이라 숨겨진 이름 후보에서 뺀다
+const INTERACTIVE = 'a[href], button, input, select, textarea, summary, [role="button"], [role="link"], '
+  + '[role="menuitem"], [role="tab"], [role="checkbox"], [role="switch"], [role="option"]';
+
+
 // 요소 안에서 스크린리더가 읽지 못하게 숨겨진 글자를 모은다 (display:none, visibility:hidden 등)
 function hiddenText(el) {
   const parts = [];
@@ -26,6 +31,9 @@ function hiddenText(el) {
   for (let t = walker.nextNode(); t; t = walker.nextNode()) {
     const parent = t.parentElement;
     if (!parent || parent.closest('script, style, template, noscript, svg')) continue;
+    if (parent.closest('[aria-hidden="true"]')) continue;
+    const owner = parent.closest(INTERACTIVE);
+    if (owner && owner !== el) continue;
     const text = normalize(t.textContent);
     if (text && isInaccessible(parent)) parts.push(text);
   }
